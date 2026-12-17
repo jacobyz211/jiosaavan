@@ -1,6 +1,6 @@
 {
   "name": "eclipse-jiosaavn-addon",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Eclipse Music addon exposing JioSaavn search and streaming, cached via Upstash Redis",
   "private": true,
   "main": "index.js",

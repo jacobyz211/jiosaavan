@@ -5,6 +5,13 @@
  * carries spoofed India geo headers so India-licensed catalog is
  * unlocked without a middle-hop backend.
  *
+ * v2.4.1 — LANDING PAGE STATUS DOT:
+ * GET /status runs a lightweight server-side probe (one song lookup, decrypt,
+ * probe the upgraded stream URL) and returns ONLY { online, maxQuality } —
+ * no upstream URLs, no error text, no API details. Cached 60s per isolate so
+ * page visits don't hammer JioSaavn. The landing page shows a green/red dot
+ * ("API online · max 320kbps") and refreshes it every minute.
+ *
  * v2.4.0 — MAX BITRATE RESTORED:
  * song.getDetails decrypts to the lowest encoded variant (_96.mp4) even
  * when the song's own flags say "320kbps": "true" (verified live: the
@@ -210,7 +217,7 @@ const CORS_HEADERS = {
   "Access-Control-Allow-Headers": "Content-Type",
 };
 
-const KNOWN_ROUTES = new Set(["manifest.json", "search", "stream", "album", "artist", "playlist", "generate", "debug"]);
+const KNOWN_ROUTES = new Set(["manifest.json", "search", "stream", "album", "artist", "playlist", "generate", "debug", "status"]);
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -398,7 +405,7 @@ function manifest(token) {
   return {
     id: token ? `com.eclipse-addons.jiosaavn.${token}` : "com.eclipse-addons.jiosaavn",
     name: "JioSaavn",
-    version: "2.4.0",
+    version: "2.4.1",
     description: "Stream Bollywood, Indian regional, and international tracks from JioSaavn.",
     icon: "https://www.jiosaavn.com/favicon.ico",
     resources: ["search", "stream", "catalog"],
@@ -616,6 +623,53 @@ async function handlePlaylist(id) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Status — public online check, no upstream details exposed           */
+/* ------------------------------------------------------------------ */
+
+const HEALTH_CACHE_MS = 60 * 1000;
+const HEALTH_PROBE_TRACK_ID = "rjkrTnma"; // Kesariya — verified 320kbps track
+let healthCache = { at: 0, data: null };
+
+async function computeHealth() {
+  const checkedAt = new Date().toISOString();
+  try {
+    const data = await jioFetch("song.getDetails", { pids: HEALTH_PROBE_TRACK_ID }, 5000);
+    const songObj = data[HEALTH_PROBE_TRACK_ID] || (data.songs && data.songs[0]);
+    if (!songObj) throw new Error("no track");
+    const more = songObj.more_info || {};
+    const encUrl = more.encrypted_media_url || songObj.encrypted_media_url;
+    if (!encUrl) throw new Error("no stream");
+
+    const nativeUrl = DES.decrypt(encUrl, DES_KEY);
+    const bestBitrate = pickConfirmedBitrate(more, songObj);
+    let url = swapBitrateSuffix(nativeUrl, bestBitrate);
+    let works = await probeStreamUrl(url);
+    if (!works && url !== nativeUrl) {
+      url = nativeUrl;
+      works = await probeStreamUrl(url);
+    }
+    if (!works) throw new Error("cdn unreachable");
+
+    const bitrate = url.match(/_(\d+)\.(mp4|mp3)$/i)?.[1] || bestBitrate || null;
+    return {
+      online: true,
+      maxQuality: bitrate ? `${bitrate}kbps` : null,
+      maxBitrate: bitrate ? parseInt(bitrate, 10) : null,
+      checkedAt,
+    };
+  } catch {
+    return { online: false, maxQuality: null, maxBitrate: null, checkedAt };
+  }
+}
+
+async function handleStatus() {
+  if (healthCache.data && Date.now() - healthCache.at < HEALTH_CACHE_MS) return healthCache.data;
+  const data = await computeHealth();
+  healthCache = { at: Date.now(), data };
+  return data;
+}
+
+/* ------------------------------------------------------------------ */
 /* Token generation                                                     */
 /* ------------------------------------------------------------------ */
 
@@ -658,6 +712,11 @@ function landingPage() {
   p.sub{font-size:14px;color:#666;margin-bottom:20px;line-height:1.6}
   .tip{background:#0a0a0a;border:1px solid #1e1e1e;border-radius:10px;padding:12px 14px;margin-bottom:20px;font-size:12px;color:#888;line-height:1.7}
   .tip b{color:#ccc}
+  .status{display:flex;align-items:center;gap:9px;font-size:12px;color:#999;margin-bottom:18px}
+  .dot{width:8px;height:8px;border-radius:50%;background:#555;flex:0 0 auto;box-shadow:0 0 0 3px rgba(255,255,255,.04);transition:background .2s,box-shadow .2s}
+  .dot.online{background:#22c55e;box-shadow:0 0 0 3px rgba(34,197,94,.18)}
+  .dot.degraded{background:#f59e0b;box-shadow:0 0 0 3px rgba(245,158,11,.18)}
+  .dot.offline{background:#ef4444;box-shadow:0 0 0 3px rgba(239,68,68,.18)}
   button{width:100%;background:#e0e0e0;color:#080808;border:none;border-radius:10px;padding:14px 18px;font-size:14px;font-weight:600;cursor:pointer;transition:opacity .15s}
   button:hover{opacity:.85}
   button:disabled{opacity:.5;cursor:not-allowed}
@@ -674,6 +733,7 @@ function landingPage() {
     <h1>JioSaavn Addon for Eclipse</h1>
     <p class="sub">Generate a unique addon URL and install it in Eclipse under Settings → Cloud Storage → Add Connection → Addons.</p>
     <div class="tip"><b>Note:</b> Direct JioSaavn API, India-region headers applied. Artist pages show full, recency-sorted discographies.</div>
+    <div class="status"><span id="statusDot" class="dot"></span><span id="statusText">Checking status…</span></div>
     <button id="genBtn" onclick="generate()">Generate Addon URL</button>
     <div id="genBox">
       <div class="label">Your manifest URL</div>
@@ -717,6 +777,28 @@ function landingPage() {
       setTimeout(function () { btn.textContent = original; }, 1500);
     });
   }
+  function loadStatus() {
+    var dot = document.getElementById('statusDot');
+    var txt = document.getElementById('statusText');
+    if (!dot || !txt) return;
+    fetch('/status', { cache: 'no-store' })
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (d.online) {
+          dot.className = 'dot online';
+          txt.textContent = 'API online · max quality ' + (d.maxQuality || 'available');
+        } else {
+          dot.className = 'dot offline';
+          txt.textContent = 'API offline';
+        }
+      })
+      .catch(function () {
+        dot.className = 'dot offline';
+        txt.textContent = 'Status unavailable';
+      });
+  }
+  loadStatus();
+  setInterval(loadStatus, 60000);
 </script>
 </body>
 </html>`;
@@ -738,6 +820,8 @@ export default {
         const newToken = generateToken();
         return json({ token: newToken, manifestUrl: `${url.origin}/${newToken}/manifest.json` });
       }
+
+      if (rest === "/status") return json(await handleStatus());
 
       if (rest === "/debug") {
         const q = url.searchParams.get("q") || "drake";
