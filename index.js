@@ -5,7 +5,15 @@
  * carries spoofed India geo headers so India-licensed catalog is
  * unlocked without a middle-hop backend.
  *
- * FIXES THIS VERSION:
+ * v2.4.0 — MAX BITRATE RESTORED:
+ * song.getDetails decrypts to the lowest encoded variant (_96.mp4) even
+ * when the song's own flags say "320kbps": "true" (verified live: the
+ * _320.mp4 URL answers 206 with ~3x the size). resolveStream now reads
+ * the confirmed bitrate flags from song.getDetails and upgrades the URL
+ * suffix to the highest one that exists (320 -> 160 -> 96 ...), with a
+ * ranged probe fallback to the native URL if the upgraded one is missing.
+ *
+ * Earlier fixes:
  * 1. Artwork upgrading now handles BOTH shapes JioSaavn returns images
  *    in: a flat string (search results) and an array of
  *    {quality, link} objects (artist profile responses). The artist
@@ -21,8 +29,9 @@
  * 4. Search album/artist/playlist limits raised substantially so
  *    results aren't artificially thin.
  *
- * STREAM URL POLICY (unchanged):
- * No bitrate substitution — decrypt and return AS-IS.
+ * STREAM URL POLICY (v2.4.0):
+ * Decrypt, then upgrade to the highest bitrate JioSaavn confirms for the
+ * track (320kbps when offered), verified against the CDN before returning.
  *
  * CACHING POLICY (unchanged):
  * - /search and /stream/:id are ALWAYS fetched fresh, no cache.
@@ -389,7 +398,7 @@ function manifest(token) {
   return {
     id: token ? `com.eclipse-addons.jiosaavn.${token}` : "com.eclipse-addons.jiosaavn",
     name: "JioSaavn",
-    version: "2.3.0",
+    version: "2.4.0",
     description: "Stream Bollywood, Indian regional, and international tracks from JioSaavn.",
     icon: "https://www.jiosaavn.com/favicon.ico",
     resources: ["search", "stream", "catalog"],
@@ -421,8 +430,41 @@ async function handleSearch(query) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Stream — decrypt and return AS-IS, no bitrate substitution           */
+/* Stream — decrypt, upgrade to the best confirmed bitrate, probe      */
 /* ------------------------------------------------------------------ */
+
+const BITRATE_TIERS = ["320", "160", "96", "64", "48", "32", "12"];
+
+function flagTrue(v) {
+  return v === true || String(v).toLowerCase() === "true";
+}
+
+/** Highest bitrate JioSaavn's own metadata confirms exists for this track. */
+function pickConfirmedBitrate(more, songObj) {
+  for (const b of BITRATE_TIERS) {
+    if (flagTrue(more[`${b}kbps`]) || flagTrue(songObj[`${b}kbps`])) return b;
+  }
+  return null;
+}
+
+function swapBitrateSuffix(url, bitrate) {
+  if (!bitrate) return url;
+  return url.replace(/_(12|16|32|48|64|96|128|160|320)\.(mp4|mp3)$/i, `_${bitrate}.$2`);
+}
+
+async function probeStreamUrl(url) {
+  try {
+    const res = await fetch(url, {
+      method: "GET",
+      headers: { Range: "bytes=0-1" },
+      signal: AbortSignal.timeout(1500),
+    });
+    try { if (res.body) await res.body.cancel(); } catch {}
+    return res.ok || res.status === 206;
+  } catch {
+    return false;
+  }
+}
 
 async function resolveStream(id, timeoutMs) {
   const data = await jioFetch("song.getDetails", { pids: id }, timeoutMs);
@@ -432,13 +474,24 @@ async function resolveStream(id, timeoutMs) {
   const encUrl = more.encrypted_media_url || songObj.encrypted_media_url;
   if (!encUrl) throw new Error("No encrypted media URL found for this track");
 
-  const finalUrl = DES.decrypt(encUrl, DES_KEY);
-  const bitrateMatch = finalUrl.match(/_(\d+)\.(mp4|mp3)$/i);
+  const nativeUrl = DES.decrypt(encUrl, DES_KEY);
+  const nativeBitrate = nativeUrl.match(/_(\d+)\.(mp4|mp3)$/i)?.[1] || null;
+  const bestBitrate = pickConfirmedBitrate(more, songObj);
+  let finalUrl = swapBitrateSuffix(nativeUrl, bestBitrate);
+
+  // Verify an upgraded variant really exists on the CDN; fall back to the
+  // native URL if not so playback never points at a missing file.
+  if (finalUrl !== nativeUrl) {
+    const exists = await probeStreamUrl(finalUrl);
+    if (!exists) finalUrl = nativeUrl;
+  }
+
+  const finalBitrate = finalUrl.match(/_(\d+)\.(mp4|mp3)$/i)?.[1] || bestBitrate || nativeBitrate;
 
   return {
     url: finalUrl,
     format: finalUrl.indexOf(".mp3") !== -1 ? "mp3" : "mp4",
-    quality: bitrateMatch ? `${bitrateMatch[1]}kbps` : "unknown",
+    quality: finalBitrate ? `${finalBitrate}kbps` : "unknown",
   };
 }
 
